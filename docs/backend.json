@@ -1,0 +1,113 @@
+
+{
+  "entities": {
+    "BusinessActor": {
+      "title": "BusinessActor",
+      "type": "object",
+      "description": "Data pelaku usaha lengkap dengan status verifikasi dan informasi rekening.",
+      "properties": {
+        "id": { "type": "string" },
+        "fullName": { "type": "string" },
+        "nik": { "type": "string" },
+        "noKK": { "type": "string" },
+        "pobDob": { "type": "string", "description": "Tempat / Tanggal Lahir" },
+        "gender": { "type": "string", "enum": ["Laki-laki", "Perempuan"] },
+        "phone": { "type": "string" },
+        "address": { "type": "string" },
+        "rtRw": { "type": "string" },
+        "kelurahan": { "type": "string" },
+        "kecamatan": { "type": "string" },
+        "businessCategory": { "type": "string", "enum": ["Kuliner", "Bukan Kuliner"] },
+        "businessName": { "type": "string" },
+        "businessLocation": { "type": "string" },
+        "coordinator": { "type": "string", "description": "Nama Koordinator Lapangan" },
+        "bankNumber": { "type": "string" },
+        "bankOwner": { "type": "string" },
+        "bankName": { "type": "string" },
+        "status": { 
+          "type": "string", 
+          "enum": ["pending", "verified_actor", "bank_pending", "finish"],
+          "description": "Status alur verifikasi data"
+        },
+        "ktpUri": { "type": "string", "description": "Data URI KTP" },
+        "kkUri": { "type": "string", "description": "Data URI KK" },
+        "nibUri": { "type": "string", "description": "Data URI NIB" },
+        "photoUsahaUri": { "type": "string", "description": "Data URI Foto Usaha" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "ownerId": { "type": "string" }
+      },
+      "required": ["fullName", "nik", "noKK", "status"]
+    },
+    "SystemUser": {
+      "title": "SystemUser",
+      "type": "object",
+      "description": "Data pengguna sistem (Admin, Petugas, atau Monitoring).",
+      "properties": {
+        "uid": { "type": "string" },
+        "fullName": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "petugas", "monitoring"] },
+        "password": { "type": "string", "description": "Password sementara untuk provisioning" },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fullName", "role"]
+    },
+    "MasterData": {
+      "title": "MasterData",
+      "type": "object",
+      "description": "Data master lengkap untuk pengecekkan validasi dari Excel.",
+      "properties": {
+        "noKK": { "type": "string" },
+        "nik": { "type": "string" },
+        "nomor": { "type": "string" },
+        "tahunPengajuan": { "type": "string" },
+        "nama": { "type": "string" },
+        "status": { "type": "string" },
+        "statusLpj": { "type": "string" },
+        "nominal": { "type": "string" },
+        "usaha": { "type": "string" },
+        "alamat": { "type": "string" },
+        "kelurahan": { "type": "string" },
+        "uploadedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["noKK", "nik"]
+    }
+  },
+  "auth": {
+    "providers": ["password", "anonymous"]
+  },
+  "firestore": {
+    "structure": [
+      {
+        "path": "/businessActors/{actorId}",
+        "definition": {
+          "entityName": "BusinessActor",
+          "schema": { "$ref": "#/backend/entities/BusinessActor" },
+          "description": "Koleksi utama data pelaku usaha"
+        }
+      },
+      {
+        "path": "/roles_admin/{adminId}",
+        "definition": {
+          "entityName": "RoleAdmin",
+          "description": "Menandai user sebagai Admin"
+        }
+      },
+      {
+        "path": "/system_users/{uid}",
+        "definition": {
+          "entityName": "SystemUser",
+          "schema": { "$ref": "#/backend/entities/SystemUser" },
+          "description": "Daftar pengguna sistem"
+        }
+      },
+      {
+        "path": "/master_data/{id}",
+        "definition": {
+          "entityName": "MasterData",
+          "schema": { "$ref": "#/backend/entities/MasterData" },
+          "description": "Data referensi lengkap dari Excel"
+        }
+      }
+    ]
+  }
+}

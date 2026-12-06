@@ -1,0 +1,654 @@
+"use client"
+
+import { useState, useMemo, useEffect } from "react"
+import { useMemoFirebase, useList, useUser, useDatabase, updateDocumentNonBlocking } from "@/firebase"
+import { ref, query, orderByChild, equalTo } from "firebase/database"
+import { logActivity, getDeviceType } from "@/lib/logger"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Input } from "@/components/ui/input"
+import { Loader2, Search, CreditCard, Building2, User, MapPin, ChevronRight, Printer, Send, CheckCircle2, FileSpreadsheet } from "lucide-react"
+import { BusinessActor } from "../lib/types"
+import { useSearchParams, useRouter } from "next/navigation"
+import { Suspense } from "react"
+import { Button } from "@/components/ui/button"
+import { useToast } from "@/hooks/use-toast"
+import { Badge } from "@/components/ui/badge"
+import { SidebarTrigger } from "@/components/ui/sidebar"
+import { ConfirmDialog } from "@/components/confirm-dialog"
+
+const BANK_LIST = [
+  "BCA", "BNI", "BRI", "BRK", "MANDIRI", "BSI", "BTN", "OCBC", "PANIN", "MUAMALAT", "MAYBANK", "BUKOPIN", "DANAMON", "PERMATA", "CIMB NIAGA"
+]
+
+export default function RekeningBankPage() {
+  return (
+    <Suspense fallback={
+      <div className="flex h-screen items-center justify-center bg-background">
+        <Loader2 className="w-10 h-10 animate-spin text-primary" />
+      </div>
+    }>
+      <RekeningBankContent />
+    </Suspense>
+  )
+}
+
+function RekeningBankContent() {
+  const { user, isUserLoading, userProfile } = useUser()
+  const { toast } = useToast()
+  const database = useDatabase()
+  const [searchQuery, setSearchQuery] = useState("")
+  const [isForwarding, setIsForwarding] = useState<string | null>(null)
+  const [showForwardDialog, setShowForwardDialog] = useState(false)
+  const [forwardPending, setForwardPending] = useState<{ bankName: string; actors: BusinessActor[] } | null>(null)
+  const searchParams = useSearchParams()
+  const router = useRouter()
+  const selectedBank = searchParams.get('bank')
+
+  const isKoordinator = userProfile?.role === 'koordinator'
+
+
+
+
+  // Pre-load cepat dari settings/actors_search (< 100ms)
+  const [searchIndexData, setSearchIndexData] = useState<BusinessActor[]>([])
+  const [isSearchLoading, setIsSearchLoading] = useState<boolean>(true)
+
+  useEffect(() => {
+    try {
+      const cached = localStorage.getItem('simpu_rekening_bank_cache')
+      if (cached) {
+        const parsed = JSON.parse(cached)
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setSearchIndexData(parsed)
+          setIsSearchLoading(false)
+        }
+      }
+    } catch {}
+
+    if (!database) return
+    import("firebase/database").then(({ ref, get }) => {
+      get(ref(database, 'settings/actors_search')).then(snap => {
+        if (snap.exists()) {
+          const val = snap.val() || {}
+          const list: BusinessActor[] = Object.entries(val).map(([id, item]: [string, any]) => ({
+            ...item,
+            id,
+          })).filter((a: any) => a.status === 'finish')
+          if (list.length > 0) {
+            setSearchIndexData(list)
+            try { localStorage.setItem('simpu_rekening_bank_cache', JSON.stringify(list)) } catch {}
+          }
+        }
+      }).catch(console.error).finally(() => setIsSearchLoading(false))
+    })
+  }, [database])
+
+  const shouldFetchMaster = Boolean(!searchIndexData || searchIndexData.length === 0)
+  const memoQuery = useMemoFirebase(() => {
+    if (!database || !user || !shouldFetchMaster) return null
+    return query(ref(database, 'businessActors'), orderByChild('status'), equalTo('finish'))
+  }, [database, user, shouldFetchMaster])
+
+
+
+  const { data: allData, isLoading } = useList<BusinessActor>(memoQuery)
+
+  const filteredAndGroupedData = useMemo(() => {
+    const sourceList = (allData && allData.length > 0) ? allData : searchIndexData
+    if (!sourceList || sourceList.length === 0) return {}
+
+    // Filter actors who are verified (lpj_pending or finish)
+    const verifiedActors = sourceList.filter((a: BusinessActor) => {
+      if (!a) return false;
+      const basicFilter = (a.status === 'finish') &&
+        (
+          (a.fullName || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+          (a.bankNumber || "").includes(searchQuery) ||
+          (a.businessName || "").toLowerCase().includes(searchQuery.toLowerCase())
+        );
+      
+      if (!basicFilter) return false;
+
+      if (isKoordinator) {
+        if (!a.coordinator || !userProfile?.fullName) return false;
+        return a.coordinator.toLowerCase() === userProfile.fullName.toLowerCase();
+      }
+      return true;
+    })
+
+    // Grouping by Bank Name
+    const groups: Record<string, BusinessActor[]> = {}
+    
+    // Initialize groups from BANK_LIST to ensure they appear even if empty (or we can skip empty ones)
+    // The user said "Menu ini menampilkan Nama Bank dan List Nama", so I'll show only those with data or all from list?
+    // I'll show all from the list that have at least one actor.
+    
+    verifiedActors.forEach((actor: BusinessActor) => {
+      const bank = actor.bankName?.toUpperCase().trim() || "LAINNYA"
+      // Find matching bank from our official list
+      const officialBank = (bank.includes("CIMB") || bank.includes("NIAGA"))
+        ? "CIMB NIAGA"
+        : (BANK_LIST.find(b => bank.includes(b)) || "LAINNYA")
+      
+      // If a bank is selected in URL, only include that bank
+      if (selectedBank && officialBank !== selectedBank.toUpperCase()) return
+
+      if (!groups[officialBank]) {
+        groups[officialBank] = []
+      }
+      groups[officialBank].push(actor)
+    })
+
+    return groups
+  }, [allData, searchIndexData, searchQuery, selectedBank, isKoordinator, userProfile])
+
+  const handleForwardToLPJ = (bankName: string, actors: BusinessActor[]) => {
+    if (!database) return
+    
+    // Only forward those who are not ready yet
+    const targetActors = actors.filter(a => !a.readyForLPJ)
+    if (targetActors.length === 0) {
+      toast({ title: "Informasi", description: "Semua data di bank ini sudah diteruskan ke LPJ." })
+      return
+    }
+
+    setForwardPending({ bankName, actors: targetActors })
+    setShowForwardDialog(true)
+  }
+
+  const confirmForwardToLPJ = () => {
+    if (!database || !forwardPending) return
+    const { bankName, actors: targetActors } = forwardPending
+
+    setIsForwarding(bankName)
+    
+    const now = new Date().toISOString()
+    targetActors.forEach(actor => {
+      const actorRef = ref(database, `businessActors/${actor.id}`)
+      updateDocumentNonBlocking(actorRef, {
+        readyForLPJ: true,
+        lpjEntryDate: now,
+        lpjNominal: null,
+        lpjDoneAt: null
+      })
+    })
+
+    logActivity({
+      query: `TERUSKAN KE LPJ: ${bankName} (${targetActors.length} DATA)`,
+      results: "Berhasil",
+      device: getDeviceType(navigator.userAgent),
+      source: 'Web',
+      method: 'REKENING BANK',
+      userId: user?.email || user?.uid || 'Admin'
+    })
+
+    toast({ title: "Berhasil Diteruskan", description: `${targetActors.length} data dikirim ke antrean LPJ.` })
+    setTimeout(() => setIsForwarding(null), 1000)
+    setForwardPending(null)
+  }
+
+  const handlePrint = () => {
+    logActivity({
+      query: `CETAK HALAMAN: Rekening Bank ${selectedBank || 'Semua'}`,
+      results: "Berhasil",
+      device: getDeviceType(navigator.userAgent),
+      source: 'Web',
+      method: 'REKENING BANK',
+      userId: user?.email || user?.uid || 'Admin'
+    });
+    window.print();
+  }
+
+  const handleExportExcel = async (actorsToExport?: BusinessActor[], bankTitle?: string) => {
+    try {
+      let data: BusinessActor[] = []
+      let titleBank = bankTitle || (selectedBank ? `Bank ${selectedBank}` : 'Semua Bank')
+
+      if (actorsToExport && actorsToExport.length > 0) {
+        data = actorsToExport
+      } else {
+        // Collect all actors currently displayed across all grouped banks
+        Object.values(filteredAndGroupedData).forEach(group => {
+          data.push(...group)
+        })
+      }
+
+      if (data.length === 0) {
+        toast({ title: "Tidak Ada Data", description: "Tidak ada data rekening untuk di-export." })
+        return
+      }
+
+      toast({ title: "⏳ Memproses Excel", description: `Sedang menyiapkan file Excel ${titleBank}...` })
+
+      const ExcelJS = (await import("exceljs")).default || await import("exceljs")
+      const workbook = new ExcelJS.Workbook()
+      const worksheet = workbook.addWorksheet("Data Rekening Bank")
+
+      // Page Setup: Landscape, A4 (paperSize: 9), Fit to 1 page wide, pas kiri kanan & tengah horizontal
+      worksheet.pageSetup = {
+        orientation: "landscape",
+        paperSize: 9, // A4
+        fitToPage: true,
+        fitToWidth: 1,
+        fitToHeight: 0,
+        horizontalCentered: true, // Margin pas rata tengah kiri-kanan saat print
+        margins: {
+          left: 0.5,
+          right: 0.5,
+          top: 0.5,
+          bottom: 0.5,
+          header: 0.3,
+          footer: 0.3
+        }
+      }
+
+      // Title rows
+      const titleRow = worksheet.addRow([`DAFTAR REKENING BANK PELAKU USAHA - ${titleBank.toUpperCase()}`])
+      titleRow.font = { name: "Tahoma", size: 13, bold: true, color: { argb: "FF1E293B" } }
+      titleRow.alignment = { vertical: "middle", horizontal: "left" }
+      titleRow.height = 30
+
+      const subTitleRow = worksheet.addRow([`Tanggal Cetak: ${new Date().toLocaleDateString('id-ID', { dateStyle: 'full' })} | Total: ${data.length} Data`])
+      subTitleRow.font = { name: "Tahoma", size: 9, italic: true, color: { argb: "FF64748B" } }
+      subTitleRow.alignment = { vertical: "middle", horizontal: "left" }
+      subTitleRow.height = 20
+
+      worksheet.addRow([]) // Spacer row
+
+      // Header columns specification
+      // Requested columns:
+      // - No
+      // - Nomor Rekening
+      // - Nama Pelaku Usaha
+      // - Kontak Pelaku Usaha
+      // - Nominal
+      const headerRow = worksheet.addRow([
+        "NO",
+        "NOMOR REKENING",
+        "NAMA PELAKU USAHA",
+        "KONTAK PELAKU USAHA",
+        "NOMINAL"
+      ])
+
+      // 40 pixel is equivalent to 30 pt in Excel
+      headerRow.height = 30
+      headerRow.eachCell((cell) => {
+        cell.font = { name: "Tahoma", size: 10, bold: true, color: { argb: "FFFFFFFF" } }
+        cell.fill = {
+          type: "pattern",
+          pattern: "solid",
+          fgColor: { argb: "FF0284C7" } // Professional Sky-600 / Primary
+        }
+        cell.alignment = { vertical: "middle", horizontal: "center", wrapText: true }
+        cell.border = {
+          top: { style: "thin", color: { argb: "FFCBD5E1" } },
+          left: { style: "thin", color: { argb: "FFCBD5E1" } },
+          bottom: { style: "thin", color: { argb: "FFCBD5E1" } },
+          right: { style: "thin", color: { argb: "FFCBD5E1" } }
+        }
+      })
+
+      // Column widths (proporsional & pas mengisi lebar kertas landscape A4)
+      worksheet.getColumn(1).width = 8   // NO
+      worksheet.getColumn(2).width = 28  // NOMOR REKENING
+      worksheet.getColumn(3).width = 46  // NAMA PELAKU USAHA
+      worksheet.getColumn(4).width = 28  // KONTAK PELAKU USAHA
+      worksheet.getColumn(5).width = 26  // NOMINAL
+
+      // Add Data Rows with row height 30 pt (40px)
+      data.forEach((actor, index) => {
+        const row = worksheet.addRow([
+          index + 1,
+          String(actor.bankNumber || "-"),
+          actor.fullName || "-",
+          actor.phone || "-",
+          1000000
+        ])
+
+        // 40 pixel in Excel is 30 points
+        row.height = 30
+
+        row.eachCell((cell, colNumber) => {
+          cell.font = { name: "Tahoma", size: 10 }
+          cell.border = {
+            top: { style: "thin", color: { argb: "FFE2E8F0" } },
+            left: { style: "thin", color: { argb: "FFE2E8F0" } },
+            bottom: { style: "thin", color: { argb: "FFE2E8F0" } },
+            right: { style: "thin", color: { argb: "FFE2E8F0" } }
+          }
+
+          // Alternating row background for clean look
+          if (index % 2 === 1) {
+            cell.fill = {
+              type: "pattern",
+              pattern: "solid",
+              fgColor: { argb: "FFF8FAFC" }
+            }
+          }
+
+          // Alignment and number formatting
+          if (colNumber === 1) {
+            cell.alignment = { vertical: "middle", horizontal: "center" }
+          } else if (colNumber === 2) {
+            // Nomor rekening: formatted as text to avoid scientific notation
+            cell.numFmt = "@"
+            cell.alignment = { vertical: "middle", horizontal: "center" }
+            cell.font = { name: "Tahoma", size: 10, bold: true, color: { argb: "FF0284C7" } }
+          } else if (colNumber === 3) {
+            cell.alignment = { vertical: "middle", horizontal: "left" }
+          } else if (colNumber === 4) {
+            cell.numFmt = "@"
+            cell.alignment = { vertical: "middle", horizontal: "center" }
+          } else if (colNumber === 5) {
+            cell.numFmt = '"Rp. "#,##0'
+            cell.alignment = { vertical: "middle", horizontal: "right" }
+            cell.font = { name: "Tahoma", size: 10, bold: true, color: { argb: "FF16A34A" } }
+          }
+        })
+      })
+
+      // Total Row
+      const totalRow = worksheet.addRow([
+        "TOTAL",
+        "",
+        "",
+        `${data.length} Orang`,
+        data.length * 1000000
+      ])
+      totalRow.height = 30
+      worksheet.mergeCells(`A${totalRow.number}:C${totalRow.number}`)
+
+      totalRow.eachCell((cell, colNumber) => {
+        cell.font = { name: "Tahoma", size: 10, bold: true, color: { argb: "FF1E293B" } }
+        cell.fill = {
+          type: "pattern",
+          pattern: "solid",
+          fgColor: { argb: "FFF1F5F9" }
+        }
+        cell.border = {
+          top: { style: "medium", color: { argb: "FF94A3B8" } },
+          left: { style: "thin", color: { argb: "FFE2E8F0" } },
+          bottom: { style: "medium", color: { argb: "FF94A3B8" } },
+          right: { style: "thin", color: { argb: "FFE2E8F0" } }
+        }
+        if (colNumber === 1) {
+          cell.alignment = { vertical: "middle", horizontal: "center" }
+        } else if (colNumber === 4) {
+          cell.alignment = { vertical: "middle", horizontal: "center" }
+        } else if (colNumber === 5) {
+          cell.numFmt = '"Rp. "#,##0'
+          cell.alignment = { vertical: "middle", horizontal: "right" }
+        }
+      })
+
+      // Write to buffer and trigger download
+      const buffer = await workbook.xlsx.writeBuffer()
+      const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      const sanitizeName = titleBank.replace(/[^a-zA-Z0-9]/g, "_")
+      const nowStr = new Date().toISOString().split("T")[0]
+      a.href = url
+      a.download = `Rekening_Bank_${sanitizeName}_${nowStr}.xlsx`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+
+      logActivity({
+        query: `EXPORT EXCEL: Rekening Bank ${titleBank} (${data.length} DATA)`,
+        results: "Berhasil",
+        device: getDeviceType(navigator.userAgent),
+        source: "Web",
+        method: "REKENING BANK",
+        userId: user?.email || user?.uid || "Admin"
+      })
+
+      toast({ title: "✅ Export Berhasil", description: `${data.length} data rekening berhasil di-export ke file Excel.` })
+    } catch (error: any) {
+      console.error("Export Excel Error:", error)
+      toast({ variant: "destructive", title: "Gagal Export", description: error?.message || "Terjadi kesalahan saat memproses file Excel." })
+    }
+  }
+
+  if (isUserLoading) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <Loader2 className="w-10 h-10 animate-spin text-primary" />
+      </div>
+    )
+  }
+
+  if (!user) return null
+
+  return (
+    <div className="p-4 md:p-8 space-y-6 md:space-y-8 max-w-7xl mx-auto animate-in fade-in duration-500">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 print:hidden">
+        <div className="space-y-1 relative">
+          <div className="flex items-center gap-3">
+            <SidebarTrigger className="text-primary hover:bg-primary/10 transition-colors" />
+            <h1 className="text-3xl md:text-5xl font-black tracking-tight font-headline text-gradient uppercase drop-shadow-sm flex items-center gap-3">
+              <CreditCard className="w-8 h-8 md:w-12 md:h-12 text-primary" /> {selectedBank ? `Bank ${selectedBank}` : 'Rekening Bank'}
+            </h1>
+          </div>
+          <p className="text-xs md:text-sm text-slate-600 font-semibold">
+            {selectedBank ? `Daftar rekening untuk bank ${selectedBank} yang telah terverifikasi.` : 'Daftar rekening pelaku usaha yang telah terverifikasi, dikelompokkan per Bank.'}
+          </p>
+        </div>
+        
+        <div className="flex flex-col md:flex-row gap-3 w-full md:w-auto">
+          <div className="relative w-full md:w-64">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground w-3.5 h-3.5" />
+            <Input 
+              placeholder="Cari..." 
+              className="pl-9 h-10 bg-white/50 backdrop-blur-sm border-primary/20 focus-visible:ring-primary rounded-xl"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+          <button 
+            onClick={() => router.push('/hasil-verifikasi?coordinator=BELUM_REKENING')}
+            className="h-10 px-4 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-xl shadow-lg shadow-amber-500/20 hover:scale-105 active:scale-95 transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+            title="Input nomor rekening bagi pelaku usaha yang telah lolos verifikasi"
+          >
+            <CreditCard className="w-4 h-4" /> INPUT REKENING
+          </button>
+          <button 
+            onClick={() => handleExportExcel()}
+            className="h-10 px-5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-lg shadow-emerald-600/20 hover:scale-105 active:scale-95 transition-all flex items-center justify-center gap-2 whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-4 h-4" /> EXPORT EXCEL
+          </button>
+          <button 
+            onClick={handlePrint}
+            className="h-10 px-6 bg-primary text-white font-bold rounded-xl shadow-lg shadow-primary/20 hover:scale-105 active:scale-95 transition-all flex items-center justify-center gap-2 whitespace-nowrap"
+          >
+            <Printer className="w-4 h-4" /> CETAK DATA
+          </button>
+        </div>
+      </div>
+
+      <div className="space-y-8">
+        {/* Print Only Header */}
+        <div className="hidden print:block text-center space-y-1 mb-8">
+          <h1 className="text-2xl font-black uppercase tracking-tight">DAFTAR PELAKU USAHA</h1>
+          <h2 className="text-lg font-bold uppercase tracking-widest text-slate-800">
+            BANK {selectedBank || 'SEMUA BANK'}
+          </h2>
+          <div className="w-full h-1 bg-black my-2" />
+          <p suppressHydrationWarning className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
+            Dicetak pada: {new Date().toLocaleString('id-ID', { dateStyle: 'long', timeStyle: 'short' })}
+          </p>
+        </div>
+
+        {isLoading ? (
+          <div className="py-20 flex flex-col items-center justify-center gap-4 text-muted-foreground">
+            <Loader2 className="w-8 h-8 animate-spin text-primary" />
+            <p className="font-bold animate-pulse uppercase tracking-widest text-xs">Memuat Data Rekening...</p>
+          </div>
+        ) : Object.keys(filteredAndGroupedData).length > 0 ? (
+          BANK_LIST.concat(["LAINNYA"]).map(bankName => {
+            const actors = filteredAndGroupedData[bankName]
+            if (!actors || actors.length === 0) return null
+
+            return (
+              <div key={bankName} className="space-y-4 animate-in slide-in-from-bottom-4 duration-500 break-inside-avoid">
+                <div className="flex items-center gap-3 px-2 print:px-0">
+                  <div className="bg-primary text-white p-2 rounded-xl shadow-lg shadow-primary/20 print:hidden">
+                    <Building2 className="w-5 h-5" />
+                  </div>
+                  <div className="flex-1">
+                    <h2 className="text-xl font-black text-slate-800 uppercase tracking-tight">{bankName}</h2>
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest print:hidden">{actors.length} Pelaku Usaha</p>
+                  </div>
+                  <Button 
+                    size="sm" 
+                    variant="outline" 
+                    onClick={() => handleExportExcel(actors, bankName)}
+                    className="h-8 rounded-lg border-emerald-600/30 text-emerald-700 hover:bg-emerald-600 hover:text-white font-bold text-[10px] px-3 gap-1.5 print:hidden"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    EXPORT EXCEL
+                  </Button>
+                  <Button 
+                    size="sm" 
+                    variant="outline" 
+                    disabled={isForwarding === bankName || actors.every(a => a.readyForLPJ)}
+                    onClick={() => handleForwardToLPJ(bankName, actors)}
+                    className="h-8 rounded-lg border-primary/20 text-primary hover:bg-primary hover:text-white font-bold text-[10px] px-3 gap-2 print:hidden"
+                  >
+                    {isForwarding === bankName ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
+                    TERUSKAN KE LPJ
+                  </Button>
+                </div>
+
+                <Card className="glass border-none shadow-xl overflow-hidden rounded-3xl print:shadow-none print:border-2 print:border-black print:rounded-none">
+                  <CardContent className="p-0">
+                    {/* Mobile Card View */}
+                    <div className="md:hidden print:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                      {actors.map((actor, index) => (
+                        <div key={actor.id} className="p-4 space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2.5">
+                              <span className="flex items-center justify-center w-6 h-6 rounded-full bg-primary/10 text-primary font-black text-xs shrink-0">
+                                {index + 1}
+                              </span>
+                              <div>
+                                <h4 className="font-bold text-sm text-slate-800 dark:text-slate-200 uppercase leading-tight">
+                                  {actor.fullName}
+                                </h4>
+                                <p className="text-[11px] text-muted-foreground uppercase font-medium">
+                                  {actor.businessName || "-"}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="font-mono font-black text-xs text-emerald-600 dark:text-emerald-400 shrink-0">
+                              Rp 1.000.000
+                            </span>
+                          </div>
+
+                          <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl space-y-1.5 border border-slate-100 dark:border-slate-800">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-muted-foreground font-medium">Nomor Rekening:</span>
+                              <span className="font-mono font-bold text-primary dark:text-primary-foreground">
+                                {actor.bankNumber || "-"}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-muted-foreground font-medium">Nama Bank:</span>
+                              <span className="font-semibold uppercase text-slate-700 dark:text-slate-300">
+                                {actor.bankName || bankName}
+                              </span>
+                            </div>
+                            {actor.readyForLPJ && (
+                              <div className="pt-1 flex justify-end">
+                                <Badge variant="outline" className="h-5 text-[9px] font-black uppercase text-emerald-600 bg-emerald-50 border-emerald-200 gap-1">
+                                  <CheckCircle2 className="w-2.5 h-2.5" /> LPJ READY
+                                </Badge>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Desktop Table View */}
+                    <div className="hidden md:block print:block overflow-x-auto">
+                      <Table className="print:border-collapse">
+                        <TableHeader className="bg-slate-50/50 print:bg-slate-100">
+                          <TableRow className="hover:bg-transparent border-b-slate-100 print:border-b-2 print:border-black">
+                            <TableHead className="w-[50px] font-black uppercase text-[10px] tracking-widest py-4 pl-6 print:text-black print:border-r-2 print:border-black">NO</TableHead>
+                            <TableHead className="w-[180px] font-black uppercase text-[10px] tracking-widest py-4 print:text-black print:border-r-2 print:border-black text-center">Nomor Rekening</TableHead>
+                            <TableHead className="w-[120px] font-black uppercase text-[10px] tracking-widest py-4 print:text-black print:border-r-2 print:border-black text-center">Nama Bank</TableHead>
+                            <TableHead className="font-black uppercase text-[10px] tracking-widest py-4 print:text-black print:border-r-2 print:border-black text-center">Nama Pelaku Usaha</TableHead>
+                            <TableHead className="w-[150px] font-black uppercase text-[10px] tracking-widest py-4 pr-6 text-right print:text-black text-center">Nominal</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {actors.map((actor, index) => (
+                            <TableRow key={actor.id} className="group hover:bg-primary/5 transition-colors border-b-slate-50 print:border-b-2 print:border-black">
+                              <TableCell className="py-4 pl-6 font-bold text-xs print:text-black print:border-r-2 print:border-black text-center">
+                                {index + 1}
+                              </TableCell>
+                              <TableCell className="font-mono text-base font-black text-primary py-4 print:text-black print:border-r-2 print:border-black text-center">
+                                {actor.bankNumber || "-"}
+                              </TableCell>
+                              <TableCell className="font-bold text-xs uppercase text-slate-600 print:text-black print:border-r-2 print:border-black text-center">
+                                {actor.bankName || bankName}
+                              </TableCell>
+                              <TableCell className="print:border-r-2 print:border-black pl-4">
+                                <div className="flex items-center justify-between gap-4">
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="font-bold text-slate-800 uppercase text-sm leading-tight print:text-black">
+                                      {actor.fullName}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-muted-foreground uppercase print:hidden">{actor.businessName}</span>
+                                  </div>
+                                  {actor.readyForLPJ && (
+                                    <Badge variant="outline" className="h-5 text-[8px] font-black uppercase text-emerald-600 bg-emerald-50 border-emerald-200 gap-1 print:hidden">
+                                       <CheckCircle2 className="w-2.5 h-2.5" /> LPJ READY
+                                    </Badge>
+                                  )}
+                                </div>
+                              </TableCell>
+                              <TableCell className="text-right pr-6 font-mono font-black text-sm text-emerald-600 print:text-black text-center whitespace-nowrap">
+                                Rp. 1.000.000
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </CardContent>
+                </Card>
+              </div>
+            )
+          })
+        ) : (
+          <div className="py-32 flex flex-col items-center justify-center text-center space-y-4 glass rounded-3xl border-dashed border-2 border-slate-200">
+            <div className="bg-slate-100 p-6 rounded-full">
+              <CreditCard className="w-12 h-12 text-slate-300" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="font-black text-xl text-slate-800 uppercase">Tidak Ada Data</h3>
+              <p className="text-sm text-muted-foreground font-medium">Belum ada data rekening yang terverifikasi untuk ditampilkan.</p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={showForwardDialog}
+        onOpenChange={setShowForwardDialog}
+        icon={<Send className="w-6 h-6" />}
+        title="Teruskan ke LPJ"
+        description={`Teruskan ${forwardPending?.actors.length ?? 0} data dari ${forwardPending?.bankName ?? ""} ke menu LPJ?`}
+        confirmText="Ya, Lanjutkan"
+        confirmIcon={<Send className="w-4 h-4" />}
+        variant="default"
+        onConfirm={confirmForwardToLPJ}
+      />
+    </div>
+  )
+}
